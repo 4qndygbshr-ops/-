@@ -1,0 +1,659 @@
+const { Telegraf, Markup } = require("telegraf");
+const { Pool } = require("pg");
+const express = require("express");
+
+const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const DATABASE_URL = process.env.DATABASE_URL;
+
+if (!BOT_TOKEN) throw new Error("TELEGRAM_BOT_TOKEN не задан");
+if (!DATABASE_URL) throw new Error("DATABASE_URL не задан");
+
+const pool = new Pool({ connectionString: DATABASE_URL });
+
+async function query(sql, params = []) {
+  const client = await pool.connect();
+  try {
+    const res = await client.query(sql, params);
+    return res.rows;
+  } finally {
+    client.release();
+  }
+}
+
+async function initDB() {
+  await query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id BIGINT PRIMARY KEY,
+      username TEXT,
+      first_name TEXT,
+      created_at TIMESTAMP DEFAULT NOW()
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS orders (
+      id SERIAL PRIMARY KEY,
+      user_id BIGINT NOT NULL,
+      recipient_username TEXT NOT NULL,
+      stars_count BIGINT NOT NULL,
+      price_per_star TEXT NOT NULL,
+      total_price TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending_payment',
+      screenshot_file_id TEXT,
+      created_at TIMESTAMP DEFAULT NOW(),
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS promo_submissions (
+      id SERIAL PRIMARY KEY,
+      user_id BIGINT NOT NULL,
+      photo_file_ids TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      submitted_at TIMESTAMP DEFAULT NOW(),
+      expires_at TIMESTAMP NOT NULL,
+      reviewed_at TIMESTAMP
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS bot_sessions (
+      user_id BIGINT PRIMARY KEY,
+      state TEXT NOT NULL,
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `);
+}
+
+const DEFAULT_PRICE_PER_STAR = 1.65;
+const CHANNEL_USERNAME = "zuozy";
+const ADMIN_USERNAME = "zruzu";
+const ADMIN_ID = process.env.ADMIN_TELEGRAM_ID ? parseInt(process.env.ADMIN_TELEGRAM_ID) : null;
+const SUPPORT_USERNAME = "gold1ng";
+const PAYMENT_PHONE = "+79966326312";
+const PAYMENT_BANK = "СБЕР";
+const STAR_PACKAGES = [50, 100, 200, 300, 500, 1000, 2500, 5000];
+const PROMO_PHOTOS_REQUIRED = 10;
+const PROMO_REVIEW_HOURS = 10;
+const BOT_TIKTOK_TAG = "@GRINCH_STARBOT";
+
+let cachedPrice = DEFAULT_PRICE_PER_STAR;
+let adminTelegramId = ADMIN_ID;
+
+async function loadPrice() {
+  try {
+    const rows = await query("SELECT value FROM settings WHERE key = 'price_per_star'");
+    if (rows[0]) {
+      const val = parseFloat(rows[0].value);
+      if (!isNaN(val) && val > 0) { cachedPrice = val; return val; }
+    }
+  } catch {}
+  return DEFAULT_PRICE_PER_STAR;
+}
+
+async function savePrice(price) {
+  await query(
+    "INSERT INTO settings(key, value) VALUES('price_per_star', $1) ON CONFLICT(key) DO UPDATE SET value=$1, updated_at=NOW()",
+    [price.toString()]
+  );
+  cachedPrice = price;
+}
+
+function getPrice() { return cachedPrice; }
+
+const sessionCache = new Map();
+
+async function getSession(userId) {
+  if (sessionCache.has(userId)) return sessionCache.get(userId);
+  try {
+    const rows = await query("SELECT state FROM bot_sessions WHERE user_id=$1", [userId]);
+    if (rows[0]) {
+      const state = JSON.parse(rows[0].state);
+      sessionCache.set(userId, state);
+      return state;
+    }
+  } catch {}
+  return { step: "idle" };
+}
+
+async function setSession(userId, state) {
+  sessionCache.set(userId, state);
+  try {
+    await query(
+      "INSERT INTO bot_sessions(user_id, state) VALUES($1, $2) ON CONFLICT(user_id) DO UPDATE SET state=$2, updated_at=NOW()",
+      [userId, JSON.stringify(state)]
+    );
+  } catch {}
+}
+
+function isAdmin(userId, username) {
+  if (ADMIN_ID && userId === ADMIN_ID) return true;
+  if (username && username === ADMIN_USERNAME) return true;
+  return false;
+}
+
+async function isSubscribed(ctx, userId) {
+  try {
+    const member = await ctx.telegram.getChatMember(`@${CHANNEL_USERNAME}`, userId);
+    return ["member", "administrator", "creator"].includes(member.status);
+  } catch { return false; }
+}
+
+async function ensureUser(userId, username, firstName) {
+  await query(
+    "INSERT INTO users(id, username, first_name) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING",
+    [userId, username ?? null, firstName ?? null]
+  );
+}
+
+async function requireSubscription(ctx) {
+  const userId = ctx.from?.id;
+  if (!userId) return false;
+  const subscribed = await isSubscribed(ctx, userId);
+  if (!subscribed) {
+    await ctx.reply(
+      `❌ Для использования бота необходимо подписаться на наш канал!\n\n📢 @${CHANNEL_USERNAME}`,
+      Markup.inlineKeyboard([
+        [Markup.button.url("📢 Подписаться на канал", `https://t.me/${CHANNEL_USERNAME}`)],
+        [Markup.button.callback("✅ Я подписался", "check_subscription")],
+      ])
+    );
+    return false;
+  }
+  return true;
+}
+
+function escapeMarkdown(text) {
+  return text.replace(/[_*[\]()~`>#+\-=|{}.!\\]/g, "\\$&");
+}
+
+function encodeRecipient(recipient) {
+  return Buffer.from(recipient).toString("base64url");
+}
+
+function decodeRecipient(encoded) {
+  return Buffer.from(encoded, "base64url").toString("utf8");
+}
+
+function showChooseRecipientType() {
+  return Markup.inlineKeyboard([
+    [
+      Markup.button.callback("👤 Себе", "recipient_self"),
+      Markup.button.callback("👥 Другу", "recipient_friend"),
+    ],
+    [Markup.button.callback("🎁 Получить звёзды бесплатно", "promo_start")],
+    [Markup.button.url("💬 Поддержка", `https://t.me/${SUPPORT_USERNAME}`)],
+  ]);
+}
+
+function buildPackagesText(recipient) {
+  const price = getPrice();
+  const lines = STAR_PACKAGES.map((s) => `⭐ ${s} — ${(s * price).toFixed(2)} ₽`).join("\n");
+  return (
+    `✅ Получатель подтверждён: *${escapeMarkdown(recipient)}*\n\n` +
+    `💫 Текущая цена: *${escapeMarkdown(price.toFixed(2))} ₽* за 1 ⭐\n\n` +
+    `*Выберите пакет:*\n${escapeMarkdown(lines)}\n\n` +
+    `_Или нажмите «Своё количество» для ввода вручную_`
+  );
+}
+
+function showStarPackages(recipient) {
+  const rows = [];
+  for (let i = 0; i < STAR_PACKAGES.length; i += 2) {
+    const row = [];
+    row.push(Markup.button.callback(`⭐ ${STAR_PACKAGES[i]}`, `buy_stars_${STAR_PACKAGES[i]}`));
+    if (STAR_PACKAGES[i + 1] !== undefined) {
+      row.push(Markup.button.callback(`⭐ ${STAR_PACKAGES[i + 1]}`, `buy_stars_${STAR_PACKAGES[i + 1]}`));
+    }
+    rows.push(row);
+  }
+  rows.push([Markup.button.callback("✏️ Своё количество", `custom_stars_${encodeRecipient(recipient)}`)]);
+  return Markup.inlineKeyboard(rows);
+}
+
+async function createOrder(ctx, userId, recipient, stars) {
+  const price = getPrice();
+  const total = (stars * price).toFixed(2);
+
+  const rows = await query(
+    "INSERT INTO orders(user_id, recipient_username, stars_count, price_per_star, total_price, status) VALUES($1,$2,$3,$4,$5,'pending_payment') RETURNING id",
+    [userId, recipient, stars, price.toString(), total]
+  );
+  const newOrder = rows[0];
+
+  if (!newOrder) {
+    await ctx.reply("❌ Ошибка при создании заказа\\. Попробуйте /start", { parse_mode: "MarkdownV2" });
+    return;
+  }
+
+  await setSession(userId, { step: "awaiting_screenshot", orderId: newOrder.id });
+
+  await ctx.reply(
+    `📋 *Заказ \\#${newOrder.id} создан*\n\n` +
+    `📨 Получатель: ${escapeMarkdown(recipient)}\n` +
+    `⭐ Количество: ${stars} звёзд\n` +
+    `💰 К оплате: ${escapeMarkdown(total)} ₽\n\n` +
+    `💳 *Реквизиты для оплаты:*\n` +
+    `Номер телефона: \`${escapeMarkdown(PAYMENT_PHONE)}\`\n\n` +
+    `⚠️ ↓↓ УКАЖИТЕ ПРАВИЛЬНЫЙ БАНК ↓↓ ⚠️\n` +
+    `Банк: *${PAYMENT_BANK}*\n` +
+    `⚠️ ↑↑ БЕЗ НЕГО ОПЛАТА НЕ ПРОЙДЕТ ↑↑ ⚠️\n\n` +
+    `Сумма: *${escapeMarkdown(total)} ₽*\n` +
+    `Комиссия: 0%\n\n` +
+    `⚠️ ↓↓ УКАЖИТЕ КОММЕНТАРИЙ ↓↓ ⚠️\n` +
+    `Комментарий: \`${newOrder.id}\` *\\(ОБЯЗАТЕЛЬНО\\!\\)*\n` +
+    `⚠️ ↑↑ БЕЗ НЕГО ОПЛАТА НЕ ПРОЙДЕТ ↑↑ ⚠️\n\n` +
+    `После оплаты отправьте *скриншот чека* в этот чат\\.`,
+    { parse_mode: "MarkdownV2" }
+  );
+}
+
+async function main() {
+  await initDB();
+  await loadPrice();
+
+  const bot = new Telegraf(BOT_TOKEN);
+
+  await bot.telegram.setMyCommands([
+    { command: "start", description: "Купить Telegram Stars" },
+    { command: "admin", description: "Панель администратора" },
+    { command: "setprice", description: "Изменить цену (только для админа)" },
+    { command: "broadcast", description: "Рассылка всем пользователям (только для админа)" },
+  ]);
+
+  bot.start(async (ctx) => {
+    const userId = ctx.from.id;
+    await ensureUser(userId, ctx.from.username, ctx.from.first_name);
+    if (isAdmin(userId, ctx.from.username)) adminTelegramId = userId;
+    const subscribed = await requireSubscription(ctx);
+    if (!subscribed) return;
+    await setSession(userId, { step: "choose_recipient_type" });
+    const price = getPrice();
+    await ctx.reply(
+      `🏠 *Добро пожаловать\\!*\n⭐️ *Сервис покупки Telegram Stars*\n\n*Как это работает:*\n☑️ Легально и по правилам Telegram\n💰 Дешевле, чем покупать напрямую\n🚀 Мгновенная доставка\n🔒 Полная анонимность — звёзды приходят от «Анонимный»\n\n💫 *Текущая цена:* ${escapeMarkdown(price.toFixed(2))} ₽ за 1 ⭐\n\n*Кому купить звёзды?*`,
+      { parse_mode: "MarkdownV2", ...showChooseRecipientType() }
+    );
+  });
+
+  bot.action("check_subscription", async (ctx) => {
+    const userId = ctx.from.id;
+    const subscribed = await isSubscribed(ctx, userId);
+    if (!subscribed) { await ctx.answerCbQuery("❌ Вы ещё не подписались!", { show_alert: true }); return; }
+    await ctx.answerCbQuery("✅ Подписка подтверждена!");
+    await ensureUser(userId, ctx.from.username, ctx.from.first_name);
+    await setSession(userId, { step: "choose_recipient_type" });
+    const price = getPrice();
+    await ctx.editMessageText(
+      `🏠 *Добро пожаловать\\!*\n⭐️ *Сервис покупки Telegram Stars*\n\n*Как это работает:*\n☑️ Легально и по правилам Telegram\n💰 Дешевле, чем покупать напрямую\n🚀 Мгновенная доставка\n🔒 Полная анонимность — звёзды приходят от «Анонимный»\n\n💫 *Текущая цена:* ${escapeMarkdown(price.toFixed(2))} ₽ за 1 ⭐\n\n*Кому купить звёзды?*`,
+      { parse_mode: "MarkdownV2", ...showChooseRecipientType() }
+    );
+  });
+
+  bot.action("recipient_self", async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    const username = ctx.from.username;
+    if (!username) {
+      await ctx.editMessageText(
+        "❌ У вашего аккаунта нет username\\. Установите его в настройках Telegram, либо купите звёзды для друга\\.",
+        { parse_mode: "MarkdownV2", ...Markup.inlineKeyboard([[Markup.button.callback("👥 Купить другу", "recipient_friend")]]) }
+      );
+      return;
+    }
+    const formatted = "@" + username;
+    await setSession(userId, { step: "confirming_recipient", recipient: formatted });
+    await ctx.editMessageText(
+      `📨 Получатель: *${escapeMarkdown(formatted)}* \\(вы\\)\n\nВсё верно?`,
+      {
+        parse_mode: "MarkdownV2",
+        ...Markup.inlineKeyboard([[
+          Markup.button.callback("✅ Подтвердить", `confirm_self_${userId}`),
+          Markup.button.callback("✏️ Изменить", "recipient_friend"),
+        ]]),
+      }
+    );
+  });
+
+  bot.action(/^confirm_self_(\d+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    const session = await getSession(userId);
+    if (session.step !== "confirming_recipient") return;
+    await setSession(userId, { step: "awaiting_stars", recipient: session.recipient });
+    await ctx.editMessageText(buildPackagesText(session.recipient), { parse_mode: "MarkdownV2", ...showStarPackages(session.recipient) });
+  });
+
+  bot.action("recipient_friend", async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    await setSession(userId, { step: "awaiting_recipient" });
+    await ctx.editMessageText("📨 Введите *@username* получателя звёзд:", { parse_mode: "MarkdownV2" });
+  });
+
+  bot.action("confirm_recipient", async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    const session = await getSession(userId);
+    if (session.step !== "confirming_recipient") return;
+    await setSession(userId, { step: "awaiting_stars", recipient: session.recipient });
+    await ctx.editMessageText(buildPackagesText(session.recipient), { parse_mode: "MarkdownV2", ...showStarPackages(session.recipient) });
+  });
+
+  bot.action("change_recipient", async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    await setSession(userId, { step: "choose_recipient_type" });
+    await ctx.editMessageText("*Кому купить звёзды?*", { parse_mode: "MarkdownV2", ...showChooseRecipientType() });
+  });
+
+  bot.action(/^buy_stars_(\d+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    const session = await getSession(userId);
+    if (session.step !== "awaiting_stars") return;
+    const stars = parseInt(ctx.match[1]);
+    await createOrder(ctx, userId, session.recipient, stars);
+  });
+
+  bot.action(/^custom_stars_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    const recipient = decodeRecipient(ctx.match[1] ?? "");
+    await setSession(userId, { step: "awaiting_stars", recipient });
+    const price = getPrice();
+    await ctx.editMessageText(
+      `✏️ Введите количество звёзд вручную:\n\n💫 Цена: ${escapeMarkdown(price.toFixed(2))} ₽ за 1 ⭐\n_минимум 50 звёзд_`,
+      { parse_mode: "MarkdownV2" }
+    );
+  });
+
+  bot.action(/^approve_order_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.answerCbQuery("❌ Нет доступа", { show_alert: true }); return; }
+    const orderId = parseInt(ctx.match[1]);
+    await query("UPDATE orders SET status='completed', updated_at=NOW() WHERE id=$1", [orderId]);
+    const rows = await query("SELECT * FROM orders WHERE id=$1", [orderId]);
+    if (rows[0]) {
+      await ctx.telegram.sendMessage(
+        rows[0].user_id,
+        `✅ *Заказ \\#${orderId} выполнен\\!*\n\n⭐ ${rows[0].stars_count} звёзд успешно отправлены получателю *${escapeMarkdown(rows[0].recipient_username)}*\n\nСпасибо за покупку\\! 🎉`,
+        { parse_mode: "MarkdownV2" }
+      );
+    }
+    await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    await ctx.answerCbQuery("✅ Заказ выполнен");
+  });
+
+  bot.action(/^reject_order_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.answerCbQuery("❌ Нет доступа", { show_alert: true }); return; }
+    const orderId = parseInt(ctx.match[1]);
+    await query("UPDATE orders SET status='rejected', updated_at=NOW() WHERE id=$1", [orderId]);
+    const rows = await query("SELECT * FROM orders WHERE id=$1", [orderId]);
+    if (rows[0]) {
+      await ctx.telegram.sendMessage(rows[0].user_id, `❌ *Заказ \\#${orderId} отклонён\\.*\n\nПо вопросам: @${SUPPORT_USERNAME}`, { parse_mode: "MarkdownV2" });
+    }
+    await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    await ctx.answerCbQuery("❌ Заказ отклонён");
+  });
+
+  bot.command("admin", async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.reply("❌ У вас нет доступа к панели администратора."); return; }
+    adminTelegramId = ctx.from.id;
+    const [totalUsers] = await query("SELECT COUNT(*) as count FROM users");
+    const [totalOrders] = await query("SELECT COUNT(*) as count FROM orders");
+    const [pendingOrders] = await query("SELECT COUNT(*) as count FROM orders WHERE status='pending_review'");
+    const [completedOrders] = await query("SELECT COUNT(*) as count FROM orders WHERE status='completed'");
+    const [rejectedOrders] = await query("SELECT COUNT(*) as count FROM orders WHERE status='rejected'");
+    const price = getPrice();
+    await ctx.reply(
+      `🛠 *Панель администратора*\n\n` +
+      `👥 Пользователей: *${totalUsers.count}*\n` +
+      `📋 Всего заказов: *${totalOrders.count}*\n` +
+      `⏳ Ожидают проверки: *${pendingOrders.count}*\n` +
+      `✅ Выполнено: *${completedOrders.count}*\n` +
+      `❌ Отклонено: *${rejectedOrders.count}*\n\n` +
+      `💫 Текущая цена: *${escapeMarkdown(price.toFixed(2))} ₽* за 1 ⭐\n\n` +
+      `📞 Поддержка: @${SUPPORT_USERNAME}`,
+      {
+        parse_mode: "MarkdownV2",
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback("📋 Заказы на проверку", "list_pending")],
+          [Markup.button.callback("💰 Изменить цену", "change_price")],
+        ]),
+      }
+    );
+  });
+
+  bot.command("setprice", async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.reply("❌ У вас нет доступа."); return; }
+    adminTelegramId = ctx.from.id;
+    const parts = ctx.message.text.trim().split(/\s+/);
+    const raw = parts[1];
+    if (!raw) {
+      const price = getPrice();
+      await ctx.reply(`💫 Текущая цена: *${escapeMarkdown(price.toFixed(2))} ₽* за 1 ⭐\n\nЧтобы изменить:\n/setprice 1\\.75`, { parse_mode: "MarkdownV2" });
+      return;
+    }
+    const newPrice = parseFloat(raw.replace(",", "."));
+    if (isNaN(newPrice) || newPrice <= 0 || newPrice > 1000) {
+      await ctx.reply("❌ Неверное значение\\. Введите число больше 0, например: /setprice 1\\.75", { parse_mode: "MarkdownV2" });
+      return;
+    }
+    await savePrice(newPrice);
+    await ctx.reply(`✅ Цена обновлена: *${escapeMarkdown(newPrice.toFixed(2))} ₽* за 1 ⭐`, { parse_mode: "MarkdownV2" });
+  });
+
+  bot.command("broadcast", async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.reply("❌ У вас нет доступа."); return; }
+    adminTelegramId = ctx.from.id;
+    const text = ctx.message.text.replace(/^\/broadcast\s*/, "").trim();
+    if (!text) { await ctx.reply("❌ Укажите текст сообщения после команды:\n/broadcast Привет, у нас новые цены!"); return; }
+    const users = await query("SELECT id FROM users");
+    let sent = 0, failed = 0;
+    for (const user of users) {
+      try { await ctx.telegram.sendMessage(user.id, text); sent++; } catch { failed++; }
+    }
+    await ctx.reply(`✅ Рассылка завершена\n\n📤 Отправлено: ${sent}\n❌ Не доставлено: ${failed}`);
+  });
+
+  bot.action("change_price", async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.answerCbQuery("❌ Нет доступа", { show_alert: true }); return; }
+    await ctx.answerCbQuery();
+    const price = getPrice();
+    await ctx.reply(`💰 *Изменение цены*\n\nТекущая цена: *${escapeMarkdown(price.toFixed(2))} ₽* за 1 ⭐\n\nОтправьте команду с новой ценой:\n/setprice 1\\.75`, { parse_mode: "MarkdownV2" });
+  });
+
+  bot.action("list_pending", async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.answerCbQuery("❌ Нет доступа", { show_alert: true }); return; }
+    await ctx.answerCbQuery();
+    const pending = await query("SELECT * FROM orders WHERE status='pending_review' LIMIT 10");
+    if (pending.length === 0) { await ctx.reply("⏳ Нет заказов, ожидающих проверки."); return; }
+    for (const order of pending) {
+      await ctx.reply(
+        `📋 Заказ #${order.id}\n👤 ID: ${order.user_id}\n📨 Получатель: ${order.recipient_username}\n⭐ Количество: ${order.stars_count} звёзд\n💰 Сумма: ${order.total_price} ₽`,
+        Markup.inlineKeyboard([[
+          Markup.button.callback("✅ Выполнен", `approve_order_${order.id}`),
+          Markup.button.callback("❌ Отклонить", `reject_order_${order.id}`),
+        ]])
+      );
+    }
+  });
+
+  bot.action("promo_start", async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    await setSession(userId, { step: "awaiting_promo_photos", photos: [] });
+    await ctx.editMessageText(
+      `🎁 *Получить звёзды бесплатно*\n\n` +
+      `Для получения бесплатных звёзд выполните задание:\n\n` +
+      `1️⃣ Напишите в TikTok пост с тегом *${escapeMarkdown(BOT_TIKTOK_TAG)}* и словом *«лучший»*\n` +
+      `2️⃣ Пришлите сюда *${PROMO_PHOTOS_REQUIRED} скриншотов* в подтверждение\n\n` +
+      `📸 *Начните отправлять скриншоты \\(0/${PROMO_PHOTOS_REQUIRED}\\):*`,
+      { parse_mode: "MarkdownV2" }
+    );
+  });
+
+  bot.action("promo_check_status", async (ctx) => {
+    await ctx.answerCbQuery();
+    const userId = ctx.from.id;
+    const pending = await query("SELECT * FROM promo_submissions WHERE user_id=$1 AND status='pending' ORDER BY submitted_at DESC LIMIT 1", [userId]);
+    if (!pending[0]) {
+      const approved = await query("SELECT * FROM promo_submissions WHERE user_id=$1 AND status='approved' ORDER BY submitted_at DESC LIMIT 1", [userId]);
+      if (approved[0]) { await ctx.reply("✅ Ваша заявка была одобрена\\! Ожидайте начисления звёзд\\.", { parse_mode: "MarkdownV2" }); }
+      else { await ctx.reply("У вас нет активных заявок\\. Используйте /start чтобы начать\\.", { parse_mode: "MarkdownV2" }); }
+      return;
+    }
+    const submission = pending[0];
+    const msLeft = new Date(submission.expires_at).getTime() - Date.now();
+    if (msLeft > 0) {
+      const hoursLeft = Math.ceil(msLeft / (1000 * 60 * 60));
+      await ctx.reply(
+        `⏳ Заявка *\\#${submission.id}* ещё проверяется\\.\n\nОсталось примерно: *${hoursLeft} ч\\.*\n\nПроверьте позже\\.`,
+        { parse_mode: "MarkdownV2", ...Markup.inlineKeyboard([[Markup.button.callback("🔄 Проверить снова", "promo_check_status")]]) }
+      );
+    } else {
+      await query("UPDATE promo_submissions SET status='expired', reviewed_at=NOW() WHERE id=$1", [submission.id]);
+      await ctx.reply(`⌛ *Сессия закончена\\.*\n\nВремя проверки вашей заявки *\\#${submission.id}* истекло\\.\n\nЕсли вы считаете, что это ошибка — обратитесь в поддержку: @${SUPPORT_USERNAME}`, { parse_mode: "MarkdownV2" });
+    }
+  });
+
+  bot.action(/^approve_promo_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.answerCbQuery("❌ Нет доступа", { show_alert: true }); return; }
+    const promoId = parseInt(ctx.match[1]);
+    await query("UPDATE promo_submissions SET status='approved', reviewed_at=NOW() WHERE id=$1", [promoId]);
+    const rows = await query("SELECT * FROM promo_submissions WHERE id=$1", [promoId]);
+    if (rows[0]) {
+      await ctx.telegram.sendMessage(rows[0].user_id, `✅ *Ваша заявка \\#${promoId} одобрена\\!*\n\nСпасибо за поддержку ${escapeMarkdown(BOT_TIKTOK_TAG)}\\! 🎉\nЗвёзды будут начислены в ближайшее время\\.`, { parse_mode: "MarkdownV2" });
+    }
+    await ctx.editMessageCaption(`✅ Заявка #${promoId} одобрена`);
+    await ctx.answerCbQuery("✅ Одобрено");
+  });
+
+  bot.action(/^reject_promo_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id, ctx.from?.username)) { await ctx.answerCbQuery("❌ Нет доступа", { show_alert: true }); return; }
+    const promoId = parseInt(ctx.match[1]);
+    await query("UPDATE promo_submissions SET status='rejected', reviewed_at=NOW() WHERE id=$1", [promoId]);
+    const rows = await query("SELECT * FROM promo_submissions WHERE id=$1", [promoId]);
+    if (rows[0]) {
+      await ctx.telegram.sendMessage(rows[0].user_id, `❌ *Заявка \\#${promoId} отклонена\\.*\n\nПо вопросам обратитесь в поддержку: @${SUPPORT_USERNAME}`, { parse_mode: "MarkdownV2" });
+    }
+    await ctx.editMessageCaption(`❌ Заявка #${promoId} отклонена`);
+    await ctx.answerCbQuery("❌ Отклонено");
+  });
+
+  bot.on("message", async (ctx) => {
+    const userId = ctx.from.id;
+    const msg = ctx.message;
+    if (isAdmin(userId, ctx.from.username)) adminTelegramId = userId;
+    if (!isAdmin(userId, ctx.from.username)) {
+      const subscribed = await requireSubscription(ctx);
+      if (!subscribed) return;
+    }
+    await ensureUser(userId, ctx.from.username, ctx.from.first_name);
+    const session = await getSession(userId);
+
+    if ("photo" in msg && session.step === "awaiting_promo_photos") {
+      const fileId = msg.photo[msg.photo.length - 1].file_id;
+      const newPhotos = [...session.photos, fileId];
+      const remaining = PROMO_PHOTOS_REQUIRED - newPhotos.length;
+      if (remaining > 0) {
+        await setSession(userId, { step: "awaiting_promo_photos", photos: newPhotos });
+        await ctx.reply(`📸 Получено: *${newPhotos.length}/${PROMO_PHOTOS_REQUIRED}*\n_Осталось отправить: ${remaining}_`, { parse_mode: "MarkdownV2" });
+      } else {
+        await setSession(userId, { step: "idle" });
+        const expiresAt = new Date(Date.now() + PROMO_REVIEW_HOURS * 60 * 60 * 1000);
+        const rows = await query(
+          "INSERT INTO promo_submissions(user_id, photo_file_ids, status, expires_at) VALUES($1,$2,'pending',$3) RETURNING id",
+          [userId, JSON.stringify(newPhotos), expiresAt]
+        );
+        const submission = rows[0];
+        await ctx.reply(
+          `✅ *Все ${PROMO_PHOTOS_REQUIRED} скриншотов получены\\!*\n\n📋 Заявка *\\#${submission?.id}* отправлена на проверку\\.\n\n⏳ Ожидайте до *${PROMO_REVIEW_HOURS} часов*\\.\n\nНажмите кнопку ниже, чтобы проверить статус:`,
+          { parse_mode: "MarkdownV2", ...Markup.inlineKeyboard([[Markup.button.callback("🔄 Проверить статус", "promo_check_status")]]) }
+        );
+        if (adminTelegramId && submission) {
+          const userTag = ctx.from.username ? `@${ctx.from.username}` : ctx.from.first_name;
+          await ctx.telegram.sendPhoto(adminTelegramId, newPhotos[0], {
+            caption: `🎁 Новая promo-заявка #${submission.id}\n\n👤 ${userTag} (ID: ${userId})\n📸 Скриншотов: ${PROMO_PHOTOS_REQUIRED}\n⏰ Истекает через ${PROMO_REVIEW_HOURS} ч.`,
+            ...Markup.inlineKeyboard([[Markup.button.callback("✅ Одобрить", `approve_promo_${submission.id}`), Markup.button.callback("❌ Отклонить", `reject_promo_${submission.id}`)]]),
+          });
+          for (let i = 1; i < newPhotos.length; i++) await ctx.telegram.sendPhoto(adminTelegramId, newPhotos[i]);
+        }
+      }
+      return;
+    }
+
+    if ("photo" in msg && session.step === "awaiting_screenshot") {
+      const fileId = msg.photo[msg.photo.length - 1].file_id;
+      await query("UPDATE orders SET status='pending_review', screenshot_file_id=$1, updated_at=NOW() WHERE id=$2", [fileId, session.orderId]);
+      await setSession(userId, { step: "idle" });
+      await ctx.reply(`✅ *Чек получен\\!* Заказ *\\#${session.orderId}* отправлен на проверку\\.\n\nОбработаем в ближайшее время\\. По вопросам: @${SUPPORT_USERNAME}`, { parse_mode: "MarkdownV2" });
+      if (adminTelegramId) {
+        const rows = await query("SELECT * FROM orders WHERE id=$1", [session.orderId]);
+        if (rows[0]) {
+          const order = rows[0];
+          const userTag = ctx.from.username ? `@${ctx.from.username}` : ctx.from.first_name;
+          await ctx.telegram.sendPhoto(adminTelegramId, fileId, {
+            caption: `🔔 Новый чек по заказу #${order.id}\n\n👤 Пользователь: ${userTag} (ID: ${userId})\n📨 Получатель: ${order.recipient_username}\n⭐ Количество: ${order.stars_count} звёзд\n💰 Сумма: ${order.total_price} ₽`,
+            ...Markup.inlineKeyboard([[Markup.button.callback("✅ Выполнен", `approve_order_${order.id}`), Markup.button.callback("❌ Отклонить", `reject_order_${order.id}`)]]),
+          });
+        }
+      }
+      return;
+    }
+
+    if (!("text" in msg)) {
+      if (session.step === "awaiting_screenshot") await ctx.reply("📸 Пожалуйста, отправьте *скриншот чека* фотографией\\.", { parse_mode: "MarkdownV2" });
+      return;
+    }
+
+    const text = msg.text.trim();
+
+    if (session.step === "awaiting_recipient") {
+      const raw = text.replace(/^@/, "").trim();
+      if (!raw || raw.length < 3 || !/^[a-zA-Z0-9_]+$/.test(raw)) {
+        await ctx.reply("❌ Неверный формат\\. Username может содержать только буквы, цифры и \\_\\.\n\nВведите username, например: `@username`", { parse_mode: "MarkdownV2" });
+        return;
+      }
+      const formatted = "@" + raw;
+      await setSession(userId, { step: "confirming_recipient", recipient: formatted });
+      await ctx.reply(
+        `📨 Вы указали получателя: *${escapeMarkdown(formatted)}*\n\nПроверьте правильность username — если ошибётесь, звёзды уйдут не туда\\!`,
+        { parse_mode: "MarkdownV2", ...Markup.inlineKeyboard([[Markup.button.callback("✅ Всё верно", "confirm_recipient"), Markup.button.callback("✏️ Изменить", "change_recipient")]]) }
+      );
+      return;
+    }
+
+    if (session.step === "awaiting_stars") {
+      const stars = parseInt(text);
+      if (isNaN(stars) || stars < 50) { await ctx.reply("❌ Минимальное количество — *50 звёзд*\\. Введите число:", { parse_mode: "MarkdownV2" }); return; }
+      await createOrder(ctx, userId, session.recipient, stars);
+      return;
+    }
+
+    await ctx.reply(`Используйте /start для начала\\. По вопросам: @${SUPPORT_USERNAME}`, { parse_mode: "MarkdownV2" });
+  });
+
+  bot.catch((err, ctx) => {
+    console.error("Ошибка бота:", err);
+  });
+
+  keepAlive();
+  bot.launch({ dropPendingUpdates: true });
+  console.log("✅ Бот запущен!");
+
+  process.once("SIGINT", () => bot.stop("SIGINT"));
+  process.once("SIGTERM", () => bot.stop("SIGTERM"));
+}
+
+function keepAlive() {
+  const server = express();
+  server.all("/", (req, res) => res.send("Бот для Telegram запущен!"));
+  server.listen(3000, () => console.log("Веб-сервер запущен: Бот активен!"));
+}
+
+main().catch(console.error);
